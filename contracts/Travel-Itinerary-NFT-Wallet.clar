@@ -374,3 +374,183 @@
         (ok true)
     )
 )
+
+(define-constant min-price-multiplier u50)
+(define-constant max-price-multiplier u200)
+(define-constant base-demand-threshold u5)
+
+(define-map location-demand
+    { location: (string-utf8 64) }
+    {
+        total-listings: uint,
+        successful-sales: uint,
+        average-price: uint,
+        last-updated: uint,
+    }
+)
+
+(define-map date-demand
+    { date: uint }
+    {
+        total-bookings: uint,
+        average-price: uint,
+        demand-score: uint,
+    }
+)
+
+(define-read-only (get-location-demand (location (string-utf8 64)))
+    (ok (map-get? location-demand { location: location }))
+)
+
+(define-read-only (get-date-demand (date uint))
+    (ok (map-get? date-demand { date: date }))
+)
+
+(define-read-only (calculate-price-suggestion
+        (location (string-utf8 64))
+        (date uint)
+        (base-price uint)
+    )
+    (let (
+            (location-data (default-to {
+                total-listings: u0,
+                successful-sales: u0,
+                average-price: base-price,
+                last-updated: u0,
+            }
+                (map-get? location-demand { location: location })
+            ))
+            (date-data (default-to {
+                total-bookings: u0,
+                average-price: base-price,
+                demand-score: u100,
+            }
+                (map-get? date-demand { date: date })
+            ))
+            (location-success-rate (if (> (get total-listings location-data) u0)
+                (/ (* (get successful-sales location-data) u100)
+                    (get total-listings location-data)
+                )
+                u50
+            ))
+            (demand-multiplier (+ u100
+                (if (> location-success-rate u70)
+                    u30
+                    u0
+                )
+                (if (> (get demand-score date-data) u150)
+                    u20
+                    u0
+                )))
+            (final-multiplier (if (> demand-multiplier max-price-multiplier)
+                max-price-multiplier
+                (if (< demand-multiplier min-price-multiplier)
+                    min-price-multiplier
+                    demand-multiplier
+                )
+            ))
+        )
+        (ok (/ (* base-price final-multiplier) u100))
+    )
+)
+
+(define-private (update-location-demand
+        (location (string-utf8 64))
+        (price uint)
+        (is-sale bool)
+    )
+    (let ((current-data (default-to {
+            total-listings: u0,
+            successful-sales: u0,
+            average-price: price,
+            last-updated: u0,
+        }
+            (map-get? location-demand { location: location })
+        )))
+        (map-set location-demand { location: location } {
+            total-listings: (+ (get total-listings current-data) u1),
+            successful-sales: (+ (get successful-sales current-data)
+                (if is-sale
+                    u1
+                    u0
+                )),
+            average-price: (/ (+ (get average-price current-data) price) u2),
+            last-updated: burn-block-height,
+        })
+        (ok true)
+    )
+)
+
+(define-private (update-date-demand
+        (date uint)
+        (price uint)
+    )
+    (let ((current-data (default-to {
+            total-bookings: u0,
+            average-price: price,
+            demand-score: u100,
+        }
+            (map-get? date-demand { date: date })
+        )))
+        (map-set date-demand { date: date } {
+            total-bookings: (+ (get total-bookings current-data) u1),
+            average-price: (/ (+ (get average-price current-data) price) u2),
+            demand-score: (+ (get demand-score current-data) u10),
+        })
+        (ok true)
+    )
+)
+
+(define-public (list-token-with-demand-pricing
+        (token-id uint)
+        (base-price uint)
+        (expires uint)
+    )
+    (let (
+            (owner (unwrap! (nft-get-owner? travel-nft token-id) err-not-token-owner))
+            (metadata (unwrap! (map-get? token-metadata { token-id: token-id })
+                err-not-token-owner
+            ))
+            (suggested-price (unwrap!
+                (calculate-price-suggestion (get location metadata)
+                    (get date metadata) base-price
+                )
+                err-price-zero
+            ))
+        )
+        (asserts! (is-eq tx-sender owner) err-not-token-owner)
+        (asserts! (> base-price u0) err-price-zero)
+        (asserts! (is-none (map-get? market-listings { token-id: token-id }))
+            err-already-listed
+        )
+        (unwrap-panic (update-location-demand (get location metadata) suggested-price false))
+        (map-set market-listings { token-id: token-id } {
+            price: suggested-price,
+            seller: tx-sender,
+            expires: expires,
+        })
+        (ok suggested-price)
+    )
+)
+
+(define-public (buy-token-with-demand-tracking (token-id uint))
+    (let (
+            (listing (unwrap! (map-get? market-listings { token-id: token-id })
+                err-not-listed
+            ))
+            (metadata (unwrap! (map-get? token-metadata { token-id: token-id })
+                err-not-token-owner
+            ))
+            (price (get price listing))
+            (seller (get seller listing))
+            (expires (get expires listing))
+        )
+        (asserts! (< burn-block-height expires) err-listing-expired)
+        (try! (stx-transfer? price tx-sender seller))
+        (try! (nft-transfer? travel-nft token-id seller tx-sender))
+        (unwrap-panic (update-location-demand (get location metadata) price true))
+        (unwrap-panic (update-date-demand (get date metadata) price))
+        (map-delete market-listings { token-id: token-id })
+        (ok true)
+    )
+)
