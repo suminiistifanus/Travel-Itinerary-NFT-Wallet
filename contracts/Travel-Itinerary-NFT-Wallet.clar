@@ -554,3 +554,221 @@
         (ok true)
     )
 )
+
+(define-constant err-escrow-not-found (err u110))
+(define-constant err-escrow-expired (err u111))
+(define-constant err-escrow-already-released (err u112))
+(define-constant err-invalid-milestone (err u113))
+(define-constant err-dispute-active (err u114))
+
+(define-map escrow-agreements
+    { escrow-id: uint }
+    {
+        buyer: principal,
+        seller: principal,
+        token-id: uint,
+        total-amount: uint,
+        released-amount: uint,
+        created-at: uint,
+        expires-at: uint,
+        status: (string-utf8 16),
+        refund-percentage: uint,
+    }
+)
+
+(define-map escrow-milestones
+    {
+        escrow-id: uint,
+        milestone-id: uint,
+    }
+    {
+        description: (string-utf8 128),
+        amount: uint,
+        completed: bool,
+        completion-date: (optional uint),
+        validator: (optional principal),
+    }
+)
+
+(define-data-var next-escrow-id uint u1)
+
+(define-read-only (get-escrow (escrow-id uint))
+    (ok (map-get? escrow-agreements { escrow-id: escrow-id }))
+)
+
+(define-read-only (get-milestone
+        (escrow-id uint)
+        (milestone-id uint)
+    )
+    (ok (map-get? escrow-milestones {
+        escrow-id: escrow-id,
+        milestone-id: milestone-id,
+    }))
+)
+
+(define-public (create-escrow
+        (token-id uint)
+        (total-amount uint)
+        (expires-at uint)
+        (refund-percentage uint)
+        (milestone-descriptions (list 5 (string-utf8 128)))
+        (milestone-amounts (list 5 uint))
+    )
+    (let (
+            (escrow-id (var-get next-escrow-id))
+            (owner (unwrap! (nft-get-owner? travel-nft token-id) err-not-token-owner))
+        )
+        (asserts! (is-eq tx-sender owner) err-not-token-owner)
+        (asserts! (> total-amount u0) err-price-zero)
+        (asserts! (<= refund-percentage u100) err-invalid-status)
+        (try! (stx-transfer? total-amount tx-sender (as-contract tx-sender)))
+        (map-set escrow-agreements { escrow-id: escrow-id } {
+            buyer: tx-sender,
+            seller: owner,
+            token-id: token-id,
+            total-amount: total-amount,
+            released-amount: u0,
+            created-at: burn-block-height,
+            expires-at: expires-at,
+            status: u"active",
+            refund-percentage: refund-percentage,
+        })
+        (var-set next-escrow-id (+ escrow-id u1))
+        (ok escrow-id)
+    )
+)
+
+(define-private (setup-milestones
+        (escrow-id uint)
+        (milestone-id uint)
+        (description (string-utf8 128))
+        (amount uint)
+    )
+    (begin
+        (map-set escrow-milestones {
+            escrow-id: escrow-id,
+            milestone-id: milestone-id,
+        } {
+            description: description,
+            amount: amount,
+            completed: false,
+            completion-date: none,
+            validator: none,
+        })
+        (ok true)
+    )
+)
+
+(define-public (complete-milestone
+        (escrow-id uint)
+        (milestone-id uint)
+    )
+    (let (
+            (escrow (unwrap! (map-get? escrow-agreements { escrow-id: escrow-id })
+                err-escrow-not-found
+            ))
+            (milestone (unwrap!
+                (map-get? escrow-milestones {
+                    escrow-id: escrow-id,
+                    milestone-id: milestone-id,
+                })
+                err-invalid-milestone
+            ))
+        )
+        (asserts! (is-eq tx-sender (get buyer escrow)) err-not-token-owner)
+        (asserts! (is-eq (get status escrow) u"active") err-escrow-expired)
+        (asserts! (not (get completed milestone)) err-escrow-already-released)
+        (map-set escrow-milestones {
+            escrow-id: escrow-id,
+            milestone-id: milestone-id,
+        } {
+            description: (get description milestone),
+            amount: (get amount milestone),
+            completed: true,
+            completion-date: (some burn-block-height),
+            validator: (some tx-sender),
+        })
+        (let ((updated-escrow (map-get? escrow-agreements { escrow-id: escrow-id })))
+            (try! (as-contract (stx-transfer? (get amount milestone) tx-sender (get seller escrow))))
+            (map-set escrow-agreements { escrow-id: escrow-id } {
+                buyer: (get buyer escrow),
+                seller: (get seller escrow),
+                token-id: (get token-id escrow),
+                total-amount: (get total-amount escrow),
+                released-amount: (+ (get released-amount escrow) (get amount milestone)),
+                created-at: (get created-at escrow),
+                expires-at: (get expires-at escrow),
+                status: (get status escrow),
+                refund-percentage: (get refund-percentage escrow),
+            })
+        )
+        (ok true)
+    )
+)
+
+(define-public (request-refund (escrow-id uint))
+    (let (
+            (escrow (unwrap! (map-get? escrow-agreements { escrow-id: escrow-id })
+                err-escrow-not-found
+            ))
+            (refund-amount (/
+                (* (- (get total-amount escrow) (get released-amount escrow))
+                    (get refund-percentage escrow)
+                )
+                u100
+            ))
+        )
+        (asserts! (is-eq tx-sender (get buyer escrow)) err-not-token-owner)
+        (asserts!
+            (or
+                (is-eq (get status escrow) u"active")
+                (> burn-block-height (get expires-at escrow))
+            )
+            err-escrow-expired
+        )
+        (if (> refund-amount u0)
+            (try! (as-contract (stx-transfer? refund-amount tx-sender (get buyer escrow))))
+            true
+        )
+        (map-set escrow-agreements { escrow-id: escrow-id } {
+            buyer: (get buyer escrow),
+            seller: (get seller escrow),
+            token-id: (get token-id escrow),
+            total-amount: (get total-amount escrow),
+            released-amount: (get released-amount escrow),
+            created-at: (get created-at escrow),
+            expires-at: (get expires-at escrow),
+            status: u"refunded",
+            refund-percentage: (get refund-percentage escrow),
+        })
+        (ok refund-amount)
+    )
+)
+
+(define-public (release-remaining-funds (escrow-id uint))
+    (let (
+            (escrow (unwrap! (map-get? escrow-agreements { escrow-id: escrow-id })
+                err-escrow-not-found
+            ))
+            (remaining-amount (- (get total-amount escrow) (get released-amount escrow)))
+        )
+        (asserts! (is-eq tx-sender (get buyer escrow)) err-not-token-owner)
+        (asserts! (is-eq (get status escrow) u"active") err-escrow-expired)
+        (if (> remaining-amount u0)
+            (try! (as-contract (stx-transfer? remaining-amount tx-sender (get seller escrow))))
+            true
+        )
+        (map-set escrow-agreements { escrow-id: escrow-id } {
+            buyer: (get buyer escrow),
+            seller: (get seller escrow),
+            token-id: (get token-id escrow),
+            total-amount: (get total-amount escrow),
+            released-amount: (get total-amount escrow),
+            created-at: (get created-at escrow),
+            expires-at: (get expires-at escrow),
+            status: u"completed",
+            refund-percentage: (get refund-percentage escrow),
+        })
+        (ok remaining-amount)
+    )
+)
