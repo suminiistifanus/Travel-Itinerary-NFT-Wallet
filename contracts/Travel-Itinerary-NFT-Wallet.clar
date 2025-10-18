@@ -772,3 +772,309 @@
         (ok remaining-amount)
     )
 )
+
+(define-constant err-badge-already-earned (err u115))
+(define-constant err-badge-not-found (err u116))
+(define-constant err-insufficient-progress (err u117))
+
+(define-constant badge-first-booking u1)
+(define-constant badge-frequent-traveler u2)
+(define-constant badge-globe-trotter u3)
+(define-constant badge-luxury-seeker u4)
+(define-constant badge-early-bird u5)
+(define-constant badge-location-explorer u6)
+
+(define-map user-badges
+    {
+        user: principal,
+        badge-id: uint,
+    }
+    {
+        earned-at: uint,
+        progress: uint,
+        tier: uint,
+    }
+)
+
+(define-map badge-definitions
+    { badge-id: uint }
+    {
+        name: (string-utf8 64),
+        description: (string-utf8 256),
+        requirement: uint,
+        tier-multiplier: uint,
+        active: bool,
+    }
+)
+
+(define-map user-travel-stats
+    { user: principal }
+    {
+        total-bookings: uint,
+        unique-locations: uint,
+        total-spent: uint,
+        highest-single-booking: uint,
+        earliest-booking-advance: uint,
+    }
+)
+
+(define-data-var badge-count uint u6)
+
+(define-read-only (get-user-badge
+        (user principal)
+        (badge-id uint)
+    )
+    (ok (map-get? user-badges {
+        user: user,
+        badge-id: badge-id,
+    }))
+)
+
+(define-read-only (get-badge-definition (badge-id uint))
+    (ok (map-get? badge-definitions { badge-id: badge-id }))
+)
+
+(define-read-only (get-user-travel-stats (user principal))
+    (ok (map-get? user-travel-stats { user: user }))
+)
+
+(define-private (initialize-badges)
+    (begin
+        (map-set badge-definitions { badge-id: badge-first-booking } {
+            name: u"First Journey",
+            description: u"Complete your first travel booking",
+            requirement: u1,
+            tier-multiplier: u1,
+            active: true,
+        })
+        (map-set badge-definitions { badge-id: badge-frequent-traveler } {
+            name: u"Frequent Flyer",
+            description: u"Complete 10 travel bookings",
+            requirement: u10,
+            tier-multiplier: u10,
+            active: true,
+        })
+        (map-set badge-definitions { badge-id: badge-globe-trotter } {
+            name: u"Globe Trotter",
+            description: u"Visit 5 unique locations",
+            requirement: u5,
+            tier-multiplier: u5,
+            active: true,
+        })
+        (map-set badge-definitions { badge-id: badge-luxury-seeker } {
+            name: u"Luxury Traveler",
+            description: u"Make a single booking over 10000 STX",
+            requirement: u10000,
+            tier-multiplier: u10000,
+            active: true,
+        })
+        (map-set badge-definitions { badge-id: badge-early-bird } {
+            name: u"Early Planner",
+            description: u"Book travel 100 blocks in advance",
+            requirement: u100,
+            tier-multiplier: u50,
+            active: true,
+        })
+        (map-set badge-definitions { badge-id: badge-location-explorer } {
+            name: u"Location Master",
+            description: u"Visit 20 unique locations",
+            requirement: u20,
+            tier-multiplier: u10,
+            active: true,
+        })
+        (ok true)
+    )
+)
+
+(define-private (update-travel-stats
+        (user principal)
+        (booking-price uint)
+        (is-new-location bool)
+        (booking-advance uint)
+    )
+    (let ((current-stats (default-to {
+            total-bookings: u0,
+            unique-locations: u0,
+            total-spent: u0,
+            highest-single-booking: u0,
+            earliest-booking-advance: u0,
+        }
+            (map-get? user-travel-stats { user: user })
+        )))
+        (map-set user-travel-stats { user: user } {
+            total-bookings: (+ (get total-bookings current-stats) u1),
+            unique-locations: (+ (get unique-locations current-stats)
+                (if is-new-location
+                    u1
+                    u0
+                )),
+            total-spent: (+ (get total-spent current-stats) booking-price),
+            highest-single-booking: (if (> booking-price (get highest-single-booking current-stats))
+                booking-price
+                (get highest-single-booking current-stats)
+            ),
+            earliest-booking-advance: (if (> booking-advance (get earliest-booking-advance current-stats))
+                booking-advance
+                (get earliest-booking-advance current-stats)
+            ),
+        })
+        (ok true)
+    )
+)
+
+(define-private (check-and-award-badge
+        (user principal)
+        (badge-id uint)
+        (current-progress uint)
+    )
+    (let (
+            (badge-def (unwrap! (map-get? badge-definitions { badge-id: badge-id })
+                err-badge-not-found
+            ))
+            (existing-badge (map-get? user-badges {
+                user: user,
+                badge-id: badge-id,
+            }))
+        )
+        (if (and
+                (>= current-progress (get requirement badge-def))
+                (is-none existing-badge)
+                (get active badge-def)
+            )
+            (begin
+                (map-set user-badges {
+                    user: user,
+                    badge-id: badge-id,
+                } {
+                    earned-at: burn-block-height,
+                    progress: current-progress,
+                    tier: u1,
+                })
+                (ok true)
+            )
+            (if (is-some existing-badge)
+                (let ((badge-data (unwrap-panic existing-badge)))
+                    (if (>= current-progress
+                            (* (get requirement badge-def)
+                                (* (get tier badge-data)
+                                    (get tier-multiplier badge-def)
+                                ))
+                        )
+                        (begin
+                            (map-set user-badges {
+                                user: user,
+                                badge-id: badge-id,
+                            } {
+                                earned-at: burn-block-height,
+                                progress: current-progress,
+                                tier: (+ (get tier badge-data) u1),
+                            })
+                            (ok true)
+                        )
+                        (ok false)
+                    )
+                )
+                (ok false)
+            )
+        )
+    )
+)
+
+(define-public (process-badges-for-booking
+        (user principal)
+        (booking-price uint)
+        (is-new-location bool)
+        (booking-advance uint)
+    )
+    (let ((stats-update (update-travel-stats user booking-price is-new-location booking-advance)))
+        (let ((stats (unwrap! (map-get? user-travel-stats { user: user })
+                err-not-token-owner
+            )))
+            (let ((badge1 (check-and-award-badge user badge-first-booking
+                    (get total-bookings stats)
+                )))
+                (let ((badge2 (check-and-award-badge user badge-frequent-traveler
+                        (get total-bookings stats)
+                    )))
+                    (let ((badge3 (check-and-award-badge user badge-globe-trotter
+                            (get unique-locations stats)
+                        )))
+                        (let ((badge4 (check-and-award-badge user badge-luxury-seeker
+                                (get highest-single-booking stats)
+                            )))
+                            (let ((badge5 (check-and-award-badge user badge-early-bird
+                                    (get earliest-booking-advance stats)
+                                )))
+                                (let ((badge6 (check-and-award-badge user
+                                        badge-location-explorer
+                                        (get unique-locations stats)
+                                    )))
+                                    (ok true)
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+)
+
+(define-public (mint-with-badges
+        (recipient principal)
+        (uri (string-utf8 256))
+        (booking-type (string-utf8 32))
+        (location (string-utf8 64))
+        (date uint)
+        (expiry uint)
+        (price uint)
+        (is-new-location bool)
+    )
+    (let ((token-id (+ (var-get last-token-id) u1)))
+        (try! (nft-mint? travel-nft token-id recipient))
+        (map-set token-uri { token-id: token-id } { uri: uri })
+        (map-set token-metadata { token-id: token-id } {
+            booking-type: booking-type,
+            location: location,
+            date: date,
+            expiry: expiry,
+            price: price,
+        })
+        (var-set last-token-id token-id)
+        (let ((booking-advance (if (> date burn-block-height)
+                (- date burn-block-height)
+                u0
+            )))
+            (try! (process-badges-for-booking recipient price is-new-location
+                booking-advance
+            ))
+        )
+        (ok token-id)
+    )
+)
+
+(define-public (buy-token-with-badges (token-id uint))
+    (let (
+            (listing (unwrap! (map-get? market-listings { token-id: token-id })
+                err-not-listed
+            ))
+            (metadata (unwrap! (map-get? token-metadata { token-id: token-id })
+                err-not-token-owner
+            ))
+            (price (get price listing))
+            (seller (get seller listing))
+            (expires (get expires listing))
+        )
+        (asserts! (< burn-block-height expires) err-listing-expired)
+        (try! (stx-transfer? price tx-sender seller))
+        (try! (nft-transfer? travel-nft token-id seller tx-sender))
+        (let ((booking-advance (if (> (get date metadata) burn-block-height)
+                (- (get date metadata) burn-block-height)
+                u0
+            )))
+            (try! (process-badges-for-booking tx-sender price false booking-advance))
+        )
+        (map-delete market-listings { token-id: token-id })
+        (ok true)
+    )
+)
