@@ -1078,3 +1078,37 @@
         (ok true)
     )
 )
+
+(define-constant max-companions-per-booking u5)
+(define-constant err-too-many-companions (err u118))
+
+(define-map booking-companions
+    { token-id: uint }
+    { companions: (list 5 principal) }
+)
+
+(define-read-only (get-booking-companions (token-id uint))
+    (ok (map-get? booking-companions { token-id: token-id }))
+)
+
+(define-public (set-booking-companions
+        (token-id uint)
+        (companions (list 5 principal))
+    )
+    (let ((owner (unwrap! (nft-get-owner? travel-nft token-id) err-not-token-owner)))
+        (asserts! (is-eq tx-sender owner) err-not-token-owner)
+        (asserts! (<= (len companions) max-companions-per-booking)
+            err-too-many-companions
+        )
+        (if (> (len companions) u0)
+            (begin
+                (map-set booking-companions { token-id: token-id } { companions: companions })
+                (ok true)
+            )
+            (begin
+                (map-delete booking-companions { token-id: token-id })
+                (ok true)
+            )
+        )
+    )
+)
